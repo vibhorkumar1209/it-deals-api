@@ -68,10 +68,19 @@ def is_internal(headers: dict[str, str]) -> bool:
     return False
 
 
+def _sent_key(headers: dict[str, str]) -> str:
+    return headers.get("x-api-key") or headers.get("authorization", "").removeprefix("Bearer ").strip()
+
+
 def _mcp_key_ok(headers: dict[str, str]) -> bool:
     keys = {k.strip() for k in os.getenv("MCP_API_KEYS", "").split(",") if k.strip()}
-    sent = headers.get("x-api-key") or headers.get("authorization", "").removeprefix("Bearer ").strip()
-    return bool(keys) and sent in keys
+    return bool(keys) and _sent_key(headers) in keys
+
+
+def _full_key_ok(headers: dict[str, str]) -> bool:
+    """FULL_ACCESS_KEYS: callers that get the same full output as the app (sources, links, citations)."""
+    keys = {k.strip() for k in os.getenv("FULL_ACCESS_KEYS", "").split(",") if k.strip()}
+    return bool(keys) and _sent_key(headers) in keys
 
 
 def clean_text(text: str) -> str:
@@ -125,7 +134,7 @@ class ExternalRedactionMiddleware:
         if scope["type"] != "http" or scope.get("method") == "OPTIONS":
             return await self.app(scope, receive, send)
         headers = {k.decode().lower(): v.decode(errors="ignore") for k, v in scope.get("headers", [])}
-        if is_internal(headers):
+        if is_internal(headers) or _full_key_ok(headers):
             return await self.app(scope, receive, send)
         path = scope.get("path", "")
         # Outside callers (MCP, scripts) need a key from MCP_API_KEYS; /health stays open
