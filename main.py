@@ -288,7 +288,7 @@ class TechStackRequest(BaseModel):
 async def tech_stack(req: TechStackRequest):
     """SSE stream: technographic profile per company."""
     from tech_stack_pipeline import find_tech_stack, TECH_STACK_FIELDS
-    from usage_logger import new_run_id, get_usage_by_run
+    from usage_logger import new_run_id
 
     async def _generate():
         def _sse(obj: dict) -> str:
@@ -332,11 +332,11 @@ async def tech_stack(req: TechStackRequest):
                     logger.error(f"Tech stack error for {inp.company_name}: {e}", exc_info=True)
                     yield _sse({"type": "heartbeat", "message": f"⚠️ Error for {inp.company_name}: {e}"})
         finally:
-            ts_usage = await asyncio.to_thread(get_usage_by_run, run_id)
-            from report_store import save_report
-            await asyncio.to_thread(save_report, run_id, "tech_stack_finder", ", ".join(i.company_name for i in req.inputs),
-                        f"{len(results)} tools found", ts_usage,
-                        data={"companies": [i.company_name for i in req.inputs], "rows": results})
+            from report_store import save_report_detached
+            saving = save_report_detached(run_id, "tech_stack_finder", ", ".join(i.company_name for i in req.inputs),
+                                          f"{len(results)} tools found",
+                                          {"companies": [i.company_name for i in req.inputs], "rows": results})
+        ts_usage = await asyncio.shield(saving)
         yield _sse({"type": "complete", "results": results, "total": len(results), "usage": ts_usage, "run_id": run_id})
 
     return StreamingResponse(
@@ -371,7 +371,7 @@ class EnrichTaskRequest(BaseModel):
 async def enrich_task(req: EnrichTaskRequest):
     """SSE stream: Gemini + Google Search Grounding → deal extraction."""
     from enrich_pipeline import enrich_company
-    from usage_logger import new_run_id, get_usage_by_run
+    from usage_logger import new_run_id
 
     async def _generate():
         def _sse(obj: dict) -> str:
@@ -434,11 +434,11 @@ async def enrich_task(req: EnrichTaskRequest):
                 yield _sse({"type": "heartbeat", "message": f"✅ {inp.company_name}: {len(company_deals)} deals found"})
         finally:
             succeeded = sum(1 for r in results if r.get("_status") == "ok")
-            deal_usage = await asyncio.to_thread(get_usage_by_run, run_id)
-            from report_store import save_report
-            await asyncio.to_thread(save_report, run_id, "it_deal_finder", ", ".join(i.company_name for i in req.inputs),
-                        f"{succeeded}/{len(results)} deals found", deal_usage,
-                        data={"companies": [i.company_name for i in req.inputs], "rows": results})
+            from report_store import save_report_detached
+            saving = save_report_detached(run_id, "it_deal_finder", ", ".join(i.company_name for i in req.inputs),
+                                          f"{succeeded}/{len(results)} deals found",
+                                          {"companies": [i.company_name for i in req.inputs], "rows": results})
+        deal_usage = await asyncio.shield(saving)
         yield _sse({
             "type": "complete",
             "results": results,
@@ -812,14 +812,18 @@ async def gcc_enrich(req: GCCEnrichRequest):
             return
 
         gcc_results = []
+        from usage_logger import new_run_id
+        run_id, saved = new_run_id(), False
         try:
             async for event in run_gcc_enrichment(
                 companies=[c.model_dump() for c in req.companies],
+                run_id=run_id,
             ):
                 if event.get("type") == "gcc_location_result":
                     gcc_results.append(event.get("result"))
                 elif event.get("type") == "complete" and event.get("run_id"):
                     from report_store import save_report
+                    saved = True
                     await asyncio.to_thread(save_report, event["run_id"], "gcc_intelligence",
                                ", ".join(c.company_name for c in req.companies),
                                f"{event.get('total_companies', 0)} companies enriched", event.get("usage"),
@@ -829,6 +833,13 @@ async def gcc_enrich(req: GCCEnrichRequest):
         except Exception as e:
             logger.error(f"GCC Enrich error: {e}", exc_info=True)
             yield _sse({"type": "error", "message": str(e)})
+        finally:
+            if not saved and gcc_results:  # caller hung up, or the run failed part-way
+                from report_store import save_report_detached
+                save_report_detached(run_id, "gcc_intelligence", ", ".join(c.company_name for c in req.companies),
+                                     f"{len(gcc_results)} locations · partial",
+                                     {"mode": "company", "query": ", ".join(c.company_name for c in req.companies),
+                                      "results": gcc_results, "deepProfiles": {}})
 
     return StreamingResponse(
         _generate(),
@@ -839,13 +850,29 @@ async def gcc_enrich(req: GCCEnrichRequest):
 
 # ── GCC Profile (Table 2) ────────────────────────────────────────────────────
 
+def _outside_caller(request: Request) -> bool:
+    from external_redaction import is_internal
+    return not is_internal({k.lower(): v for k, v in request.headers.items()})
+
+
+def _save_gcc_table(run_id: str, company: str, location: str, table: str, text: str) -> None:
+    """One Table 2/3 as a GCC report. Key format mirrors profileStoreKey() in GCCIntelContent.js."""
+    import re
+    from report_store import save_report_detached
+    key = re.sub(r"\s+", "_", f"{company}||{location}".lower())
+    save_report_detached(run_id, "gcc_intelligence", company,
+                         f"{'Operational' if table == 'table2' else 'Design'} profile · {location}",
+                         {"mode": "company", "query": company, "results": [{"company_name": company, "gcc_location": location}],
+                          "deepProfiles": {key: {table: text, "company": company, "location": location}}})
+
+
 class GCCProfileRequest(BaseModel):
     company_name: str = Field(..., min_length=1)
     gcc_location: str = Field(..., min_length=1)
 
 
 @app.post("/api/gcc-profile")
-async def gcc_profile(req: GCCProfileRequest):
+async def gcc_profile(req: GCCProfileRequest, request: Request):
     """SSE: generate 8-dimension operational profile (Table 2) for a specific GCC."""
     from gcc_pipeline import run_gcc_profile
 
@@ -858,7 +885,11 @@ async def gcc_profile(req: GCCProfileRequest):
             return
 
         try:
-            async for event in run_gcc_profile(req.company_name, req.gcc_location):
+            from usage_logger import new_run_id
+            run_id = new_run_id()
+            async for event in run_gcc_profile(req.company_name, req.gcc_location, run_id):
+                if event.get("type") == "profile_text" and _outside_caller(request):
+                    _save_gcc_table(run_id, req.company_name, req.gcc_location, "table2", event["text"])
                 yield _sse(event)
         except Exception as e:
             logger.error(f"GCC Profile error: {e}", exc_info=True)
@@ -879,7 +910,7 @@ class GCCDesignRequest(BaseModel):
 
 
 @app.post("/api/gcc-design")
-async def gcc_design(req: GCCDesignRequest):
+async def gcc_design(req: GCCDesignRequest, request: Request):
     """SSE: generate 3-pillar operational design profile (Table 3) for a specific GCC."""
     from gcc_pipeline import run_gcc_design
 
@@ -892,7 +923,11 @@ async def gcc_design(req: GCCDesignRequest):
             return
 
         try:
-            async for event in run_gcc_design(req.company_name, req.gcc_location):
+            from usage_logger import new_run_id
+            run_id = new_run_id()
+            async for event in run_gcc_design(req.company_name, req.gcc_location, run_id):
+                if event.get("type") == "design_text" and _outside_caller(request):
+                    _save_gcc_table(run_id, req.company_name, req.gcc_location, "table3", event["text"])
                 yield _sse(event)
         except Exception as e:
             logger.error(f"GCC Design error: {e}", exc_info=True)
@@ -930,6 +965,12 @@ async def aftermarket_dive(req: AftermarketRequest):
             yield _sse({"type": "error", "message": "GOOGLE_AI_API_KEY not set."})
             return
 
+        # Stream event → report table, so a cut-off run still saves what it found.
+        tables = {"capability_row": "capRows", "spend_module_row": "spendRows", "aggregate_spend_row": "aggRows",
+                  "spend_deal_row": "spendDealRows", "readiness_row": "readyRows", "competitor_row": "compRows"}
+        found: dict[str, list] = {k: [] for k in tables.values()}
+        from usage_logger import new_run_id
+        run_id, saved = new_run_id(), False
         try:
             from aftermarket_pipeline import ALL_SECTIONS
             sections = set(req.sections_to_run) & ALL_SECTIONS if req.sections_to_run else None
@@ -941,9 +982,13 @@ async def aftermarket_dive(req: AftermarketRequest):
                 target_vendor=req.target_vendor,
                 sections_to_run=sections,
                 existing_spend_rows=req.existing_spend_rows or [],
+                run_id=run_id,
             ):
+                if event.get("type") in tables and event.get("row"):
+                    found[tables[event["type"]]].append(event["row"])
                 if event.get("type") == "complete" and event.get("run_id"):
                     from report_store import save_report
+                    saved = True
                     await asyncio.to_thread(save_report, event["run_id"], "aftermarket_intelligence", req.company_name,
                                f"{len(event.get('sections_ran', []))} section(s)", event.get("usage"),
                                data={"company": req.company_name, "domain": req.domain,
@@ -958,6 +1003,13 @@ async def aftermarket_dive(req: AftermarketRequest):
         except Exception as e:
             logger.error(f"Aftermarket dive error: {e}", exc_info=True)
             yield _sse({"type": "error", "message": str(e)})
+        finally:
+            if not saved and any(found.values()):  # caller hung up, or the run failed part-way
+                from report_store import save_report_detached
+                save_report_detached(run_id, "aftermarket_intelligence", req.company_name,
+                                     f"{sum(map(len, found.values()))} findings · partial",
+                                     {"company": req.company_name, "domain": req.domain,
+                                      "summary": f"{len(found['capRows'])} capabilities · partial", **found})
 
     return StreamingResponse(
         _generate(),
@@ -1072,6 +1124,8 @@ async def signal_intel(req: SignalIntelRequest):
             return
 
         all_signals = []
+        from usage_logger import new_run_id
+        run_id, saved = new_run_id(), False
         try:
             companies = [{"name": c.name, "domain": c.domain} for c in req.target_companies]
             async for event in run_signal_intelligence(
@@ -1081,6 +1135,7 @@ async def signal_intel(req: SignalIntelRequest):
                 key_triggers=req.key_triggers,
                 target_tech=req.target_tech,
                 lookback_days=req.lookback_days,
+                run_id=run_id,
             ):
                 if event.get("type") == "signal_row" and event.get("row"):
                     all_signals.append(event["row"])
@@ -1089,6 +1144,7 @@ async def signal_intel(req: SignalIntelRequest):
                     all_signals = [r for r in all_signals if r.get("company") != company] + (event.get("rows") or [])
                 elif event.get("type") == "complete" and event.get("run_id"):
                     from report_store import save_report
+                    saved = True
                     await asyncio.to_thread(save_report, event["run_id"], "signal_intelligence",
                                ", ".join(c.name for c in req.target_companies),
                                f"{event.get('total', 0)} signals · {event.get('companies_done', 0)} companies",
@@ -1102,6 +1158,13 @@ async def signal_intel(req: SignalIntelRequest):
         except Exception as e:
             logger.error(f"Signal Intel error: {e}", exc_info=True)
             yield _sse({"type": "error", "message": str(e)})
+        finally:
+            if not saved and all_signals:  # caller hung up, or the run failed part-way
+                from report_store import save_report_detached
+                save_report_detached(run_id, "signal_intelligence", ", ".join(c.name for c in req.target_companies),
+                                     f"{len(all_signals)} signals · partial",
+                                     {"companies": ", ".join(c.name for c in req.target_companies), "total": len(all_signals),
+                                      "userCompany": req.user_company, "timeline": f"{req.lookback_days}d", "rows": all_signals})
 
     return StreamingResponse(
         _generate(),
@@ -1431,6 +1494,8 @@ async def competitive_analyze(req: CompetitiveAnalyzeRequest):
 
         comp_results = []
         comp_synthesis = ""
+        from usage_logger import new_run_id
+        run_id, saved = new_run_id(), False
         try:
             async for event in run_competitive_analysis(
                 target_company=req.target_company,
@@ -1440,6 +1505,7 @@ async def competitive_analyze(req: CompetitiveAnalyzeRequest):
                 benchmark_focus=benchmark_focus_str,
                 industry_context=req.industry_context,
                 technology_context=req.technology_context,
+                run_id=run_id,
             ):
                 if event.get("type") == "company_result":
                     comp_results.append({"company": event.get("company"), "domain": event.get("domain"),
@@ -1448,6 +1514,7 @@ async def competitive_analyze(req: CompetitiveAnalyzeRequest):
                     comp_synthesis = event.get("text", "")
                 elif event.get("type") == "complete" and event.get("run_id"):
                     from report_store import save_report
+                    saved = True
                     await asyncio.to_thread(save_report, event["run_id"], "compkill", req.target_company,
                                f"{len(competitors)} competitors · {len(enabled)} modules", event.get("usage"),
                                data={"target": req.target_company, "competitors": [c["name"] for c in competitors],
@@ -1458,6 +1525,14 @@ async def competitive_analyze(req: CompetitiveAnalyzeRequest):
         except Exception as e:
             logger.error(f"Competitive analyze error: {e}", exc_info=True)
             yield _sse({"type": "error", "message": str(e)})
+        finally:
+            if not saved and comp_results:  # caller hung up, or the run failed part-way
+                from report_store import save_report_detached
+                save_report_detached(run_id, "compkill", req.target_company, f"{len(comp_results)} companies analysed · partial",
+                                     {"target": req.target_company, "competitors": [c["name"] for c in competitors],
+                                      "modules": enabled, "benchmarkFoci": req.benchmark_focus,
+                                      "industryContext": req.industry_context, "technologyContext": req.technology_context,
+                                      "results": comp_results, "synthesis": comp_synthesis})
 
     return StreamingResponse(
         _generate(),
@@ -1544,10 +1619,12 @@ async def industry_deals_search(req: IndustryDealsSearchRequest):
             return f"data: {json.dumps(obj)}\n\n"
         renewal_deals = []
         all_deals = []
+        from usage_logger import new_run_id
+        run_id, saved = new_run_id(), False
         try:
             async for event in search_industry_deals(
                 req.companies, req.industry, req.geography,
-                req.renewal_timeframe, req.focus_tech,
+                req.renewal_timeframe, req.focus_tech, run_id=run_id,
             ):
                 if event.get("type") == "deal" and event.get("deal"):
                     deal = event["deal"]
@@ -1556,6 +1633,7 @@ async def industry_deals_search(req: IndustryDealsSearchRequest):
                         renewal_deals.append(deal)
                 elif event.get("type") == "complete" and event.get("run_id"):
                     from report_store import save_report
+                    saved = True
                     await asyncio.to_thread(save_report, event["run_id"], "it_deals_by_industry", f"{req.industry} · {req.geography}",
                                f"{event.get('processed', 0)}/{event.get('total', 0)} companies searched", event.get("usage"),
                                data={"industry": req.industry, "geography": req.geography,
@@ -1566,6 +1644,15 @@ async def industry_deals_search(req: IndustryDealsSearchRequest):
         except Exception as e:
             logger.error(f"Industry deals search error: {e}", exc_info=True)
             yield _sse({"type": "error", "message": str(e)})
+        finally:
+            if not saved and all_deals:  # caller hung up, or the run failed part-way
+                from report_store import save_report_detached
+                save_report_detached(run_id, "it_deals_by_industry", f"{req.industry} · {req.geography}",
+                                     f"{len(all_deals)} deals · partial",
+                                     {"industry": req.industry, "geography": req.geography,
+                                      "renewal_timeframe": req.renewal_timeframe, "focus_tech": req.focus_tech,
+                                      "companies": [c.get("company_name") for c in req.companies],
+                                      "renewalDeals": renewal_deals, "allDeals": all_deals})
 
     return StreamingResponse(
         _generate(),

@@ -1158,6 +1158,7 @@ async def run_aftermarket_deep_dive(
     target_vendor: str = "",
     sections_to_run: set | None = None,   # None = all sections
     existing_spend_rows: list | None = None,  # caller passes previously computed spend rows
+    run_id: str = "",
 ) -> AsyncGenerator[dict, None]:
     """
     Yields: heartbeat | capability_row | gap_row | spend_module_row |
@@ -1166,7 +1167,7 @@ async def run_aftermarket_deep_dive(
     sections_to_run: subset of ALL_SECTIONS to regenerate. None = run all.
     """
     from usage_logger import new_run_id, get_usage_by_run
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     run = set(sections_to_run) if sections_to_run else ALL_SECTIONS
     partial = bool(sections_to_run)  # True if only regenerating some sections

@@ -595,10 +595,11 @@ async def run_competitive_analysis(
     benchmark_focus: str,
     industry_context: str = "",
     technology_context: str = "",
+    run_id: str = "",
 ) -> AsyncGenerator[dict, None]:
     """Yield SSE-ready dicts for each module result, then synthesis."""
     from usage_logger import new_run_id, get_usage_by_run
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     all_companies = [{"name": target_company, "domain": target_domain, "is_target": True}]
     for c in competitors:

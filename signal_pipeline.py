@@ -707,6 +707,7 @@ async def run_signal_intelligence(
     target_tech: str = "",
     lookback_days: int = 365,
     max_concurrent: int = 4,
+    run_id: str = "",
 ) -> AsyncGenerator[dict, None]:
     """
     Yields:
@@ -716,7 +717,7 @@ async def run_signal_intelligence(
       {type: "complete", total: int, companies_done: int}
     """
     from usage_logger import new_run_id, get_usage_by_run
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     total_signals = 0
     companies_done = 0

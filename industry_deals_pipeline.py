@@ -332,9 +332,10 @@ async def search_industry_deals(
     geography: str,
     renewal_timeframe: str,
     focus_tech: str = "",
+    run_id: str = "",
 ) -> AsyncGenerator[dict, None]:
     from usage_logger import new_run_id, get_usage_by_run
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     renewal_days = RENEWAL_WINDOW_DAYS.get(renewal_timeframe, 365)
     today = datetime.date.today()

@@ -705,6 +705,7 @@ async def _enrich_one_location(
 async def run_gcc_enrichment(
     companies: list[dict],
     max_concurrent: int = 2,
+    run_id: str = "",
 ) -> AsyncGenerator[dict, None]:
     """
     For each company:
@@ -717,7 +718,7 @@ async def run_gcc_enrichment(
         return
 
     from usage_logger import new_run_id, get_usage_by_run
-    run_id = new_run_id()
+    run_id = run_id or new_run_id()
 
     total_cos = min(len(companies), 50)
     yield {"type": "heartbeat", "message": f"🚀 Starting GCC enrichment for {total_cos} compan{'y' if total_cos == 1 else 'ies'}…"}
@@ -1047,7 +1048,7 @@ async def _await_with_pings(fut, timeout: int, label: str, ping_interval: int = 
 
 # ── TABLE 2 RUNNER ────────────────────────────────────────────────────────────
 
-async def run_gcc_profile(company_name: str, gcc_location: str) -> AsyncGenerator[dict, None]:
+async def run_gcc_profile(company_name: str, gcc_location: str, run_id: str = "") -> AsyncGenerator[dict, None]:
     """Stream Table 2: 8-dimension operational profile for a specific GCC."""
     yield {"type": "heartbeat", "message": f"🔍 Researching {company_name} at {gcc_location}…"}
     await asyncio.sleep(0)
@@ -1055,7 +1056,7 @@ async def run_gcc_profile(company_name: str, gcc_location: str) -> AsyncGenerato
     loop = asyncio.get_event_loop()
     prompt = _table2_prompt(company_name, gcc_location)
 
-    fut = loop.run_in_executor(None, _gemini_text_sync, prompt, "gcc_profile", 12288)
+    fut = loop.run_in_executor(None, _gemini_text_sync, prompt, "gcc_profile", 12288, run_id)
     text = None
     async for ev in _await_with_pings(fut, 280, "Building operational profile"):
         if ev["type"] == "_result":
@@ -1072,7 +1073,7 @@ async def run_gcc_profile(company_name: str, gcc_location: str) -> AsyncGenerato
 
 # ── TABLE 3 RUNNER ────────────────────────────────────────────────────────────
 
-async def run_gcc_design(company_name: str, gcc_location: str) -> AsyncGenerator[dict, None]:
+async def run_gcc_design(company_name: str, gcc_location: str, run_id: str = "") -> AsyncGenerator[dict, None]:
     """Stream Table 3: 3-pillar operational design profile for a specific GCC."""
     yield {"type": "heartbeat", "message": f"🏗️ Building design profile for {company_name} at {gcc_location}…"}
     await asyncio.sleep(0)
@@ -1080,7 +1081,7 @@ async def run_gcc_design(company_name: str, gcc_location: str) -> AsyncGenerator
     loop = asyncio.get_event_loop()
     prompt = _table3_prompt(company_name, gcc_location)
 
-    fut = loop.run_in_executor(None, _gemini_text_sync, prompt, "gcc_design", 12288)
+    fut = loop.run_in_executor(None, _gemini_text_sync, prompt, "gcc_design", 12288, run_id)
     text = None
     async for ev in _await_with_pings(fut, 280, "Building design profile"):
         if ev["type"] == "_result":

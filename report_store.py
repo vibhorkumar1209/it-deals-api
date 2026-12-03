@@ -14,6 +14,7 @@ rationale applies, and storage is ephemeral (Render's local disk doesn't
 survive a redeploy), so this is a rolling window, not a permanent record.
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -87,6 +88,28 @@ def save_report(run_id: str, module: str, target: str, summary: str,
             conn.close()
     except Exception as e:
         logger.warning(f"save_report failed for {module}/{run_id}: {e}")
+
+
+_saving: set[asyncio.Task] = set()  # strong refs, so a save is never garbage-collected mid-write
+
+
+def save_report_detached(run_id: str, module: str, target: str, summary: str, data: dict) -> asyncio.Task:
+    """Save in a task of its own and return it (result: the run's usage).
+
+    Use this from a stream's `finally`. When the caller hangs up, Starlette
+    cancels the request, and any `await` in that `finally` is cancelled too —
+    so awaiting the save there silently drops the report."""
+    from usage_logger import get_usage_by_run
+
+    async def _save():
+        usage = await asyncio.to_thread(get_usage_by_run, run_id)
+        await asyncio.to_thread(save_report, run_id, module, target, summary, usage, data)
+        return usage
+
+    task = asyncio.create_task(_save())
+    _saving.add(task)
+    task.add_done_callback(_saving.discard)
+    return task
 
 
 def list_reports(module: str = "", limit: int = 100) -> list[dict]:
