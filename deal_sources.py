@@ -11,7 +11,13 @@ and the URL the model types into its JSON is often invented. So for each deal:
    buyer's own site, then a press-release wire) over news coverage, then the
    page the model named, then the best title match.
 
+Pages are fetched from our server, and many news and vendor sites refuse data-centre
+IPs (Render). So when no fetched page passes, Parallel Search (which fetches on its
+side and returns real URLs with page excerpts) is asked for the deal's announcement,
+and its results go through the same both-names check and ranking.
+
 A deal with no page that passes gets source "" rather than a wrong link.
+Each deal also gets `_source_check` saying how its link was settled.
 """
 from __future__ import annotations
 
@@ -20,6 +26,8 @@ import html
 import logging
 import re
 from urllib.parse import urlparse, urlunparse
+
+import os
 
 import httpx
 
@@ -34,6 +42,11 @@ _THIRD_PARTY = ("bing.com", "yahoo.com", "msn.com", "feedly.com", "scribd.com",
                 "marketscreener.com", "investing.com", "stocktitan.net", "tipranks.com",
                 "theorg.com", "craft.co", "owler.com", "wikipedia.org", "facebook.com", "x.com",
                 "twitter.com", "youtube.com", "reddit.com", "slideshare.net")
+_COMMON = {"with", "that", "this", "from", "will", "their", "which", "have", "been", "into",
+           "also", "over", "more", "across", "including", "company", "companies", "services",
+           "service", "solutions", "technology", "technologies", "digital", "partnership",
+           "agreement", "contract", "deal", "signed", "announced", "provide", "providing", "support",
+           "years", "year", "global", "enterprise", "business", "strategic", "partner", "platform"}
 _UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
        "Accept-Language": "en-US,en;q=0.9"}
@@ -122,40 +135,95 @@ class SourceResolver:
             self._pages[key] = asyncio.ensure_future(self._fetch(key))
         return self._pages[key]
 
-    async def pick(self, deal: dict, company_name: str, company_domain: str = "") -> str:
+    def _score(self, final: str, text: str, title: str, deal: dict, company_name: str,
+               company_domain: str, model_url: str) -> float | None:
+        """Rank a page as this deal's source, or None if it can't be the source."""
         vendor = deal.get("vendor", "")
+        host = _host(final)
+        if (not host or _WRAPPER.search(host) or _is_third_party(host)
+                or not _mentions(text, vendor) or not _mentions(text, company_name)):
+            return None
+        want = set(re.findall(r"[a-z0-9]+", f"{vendor} {deal.get('description', '')}".lower()))
+        own = (any(t in host for t in name_tokens(vendor) if len(t) > 2)
+               or any(t in host for t in name_tokens(company_name) if len(t) > 2)
+               or bool(company_domain and _host("https://" + company_domain.split("/")[0]) in host))
+        return (4 * own
+                + 2 * any(host == w or host.endswith("." + w) for w in _WIRES)
+                + 3 * bool(model_url and _norm(final) == _norm(model_url))
+                + min(len(want & set(re.findall(r"[a-z0-9]+", (title or "").lower()))), 5) * 0.2)
+
+    async def _search(self, deal: dict, company_name: str) -> list[tuple[str, str, str]]:
+        """Parallel Search for the deal's announcement: [(url, title, lowercased excerpt text)]."""
+        key = os.getenv("PARALLEL_API_KEY", "")
+        if not key:
+            return []
+        vendor = re.sub(r"\s*\([^)]*\)\s*$", "", deal.get("vendor", ""))
+        year = (deal.get("last_detected") or deal.get("start_date") or "")[:4]
+        topic = " ".join((deal.get("description") or "").split()[:12])
+        body = {
+            "objective": (f"Find the original announcement (press release, newsroom post, filing or "
+                          f"original news article) of the {vendor} deal with {company_name}"
+                          f"{' in ' + year if year else ''}: {topic}"),
+            "search_queries": [f"{company_name} {vendor} {year} {topic}".strip(),
+                               f"{vendor} {company_name} contract OR agreement OR partnership {year}".strip()],
+            "mode": "advanced",
+            "advanced_settings": {"max_results": 8, "excerpt_settings": {"max_chars_per_result": 1500}},
+        }
+        try:
+            async with self._sem:
+                resp = await self._client.post("https://api.parallel.ai/v1/search", json=body,
+                                               headers={"x-api-key": key}, timeout=40)
+            resp.raise_for_status()
+            results = resp.json().get("results") or []
+        except Exception as e:
+            logger.warning(f"Parallel source search failed for {vendor}: {type(e).__name__}")
+            return []
+        return [(r.get("url", ""), r.get("title", "") or "",
+                 f"{r.get('title', '')} {' '.join(r.get('excerpts') or [])}".lower())
+                for r in results if r.get("url")]
+
+    async def pick(self, deal: dict, company_name: str, company_domain: str = "") -> str:
+        url, how = await self._pick(deal, company_name, company_domain)
+        deal["_source_check"] = how
+        return url
+
+    async def _pick(self, deal: dict, company_name: str, company_domain: str = "") -> tuple[str, str]:
         model_url = (deal.get("_model_source") or "").strip()
         candidates: list[tuple[str, str]] = []  # (url, grounding title)
         if model_url.startswith("http"):
             candidates.append((model_url, ""))
         candidates += [(u, t) for u, t in deal.get("_grounding") or [] if u]
-        if not candidates or not vendor:
-            return ""
+        if not deal.get("vendor"):
+            return "", "no vendor"
 
         fetched = await asyncio.gather(*(self.page(u) for u, _ in candidates))
-        want = set(re.findall(r"[a-z0-9]+", f"{vendor} {deal.get('description', '')}".lower()))
-        vendor_toks, buyer_toks = name_tokens(vendor), name_tokens(company_name)
-        model_norm = _norm(model_url) if model_url else ""
         best, best_score = "", None
-        for (url, title), got in zip(candidates, fetched):
-            if not got:
+        for (_, title), got in zip(candidates, fetched):
+            if got:
+                sc = self._score(got[0], got[1], title, deal, company_name, company_domain, model_url)
+                if sc is not None and (best_score is None or sc > best_score):
+                    best, best_score = got[0], sc
+        reached = sum(1 for g in fetched if g)
+        if best:
+            return best, f"page ({reached}/{len(candidates)} pages reached)"
+
+        found = await self._search(deal, company_name)
+        # A search hit only names both firms somewhere, so it must also be about THIS deal:
+        # the deal's year, or several of its distinctive topic words, appear in the page.
+        names = set(name_tokens(deal.get("vendor", ""))) | set(name_tokens(company_name))
+        topic = {w for w in re.findall(r"[a-z]{4,}", (deal.get("description") or "").lower())
+                 if w not in names and w not in _COMMON}
+        year = (deal.get("last_detected") or deal.get("start_date") or "")[:4]
+        for url, title, text in found:
+            hits = sum(1 for w in topic if w in text)
+            if hits < 3 and not (year.isdigit() and year in text and hits >= 1):
                 continue
-            final, text = got
-            host = _host(final)
-            if _is_third_party(host) or not _mentions(text, vendor) or not _mentions(text, company_name):
-                continue
-            own = (any(t in host for t in vendor_toks if len(t) > 2)
-                   or any(t in host for t in buyer_toks if len(t) > 2)
-                   or (company_domain and _host("https://" + company_domain.split("/")[0]) in host))
-            score = (
-                4 * own
-                + 2 * any(host == w or host.endswith("." + w) for w in _WIRES)
-                + 3 * (url == model_url or _norm(final) == model_norm)
-                + min(len(want & set(re.findall(r"[a-z0-9]+", (title or "").lower()))), 5) * 0.2
-            )
-            if best_score is None or score > best_score:
-                best, best_score = final, score
-        return best
+            sc = self._score(url, text, title, deal, company_name, company_domain, model_url)
+            if sc is not None and (best_score is None or sc > best_score):
+                best, best_score = url, sc
+        if best:
+            return best, f"search ({reached}/{len(candidates)} pages reached)"
+        return "", f"none ({reached}/{len(candidates)} pages reached, {len(found)} search results)"
 
 
 async def attach_sources(deals: list[dict], company_name: str, company_domain: str,
