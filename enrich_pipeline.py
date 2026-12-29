@@ -727,15 +727,35 @@ def _window() -> str:
     return f"{y - 10}–{y}"
 
 
-def _discovery_prompt(company_name: str, domain: str) -> str:
+# Each discovery search looks from one angle, so together they cover far more vendors than
+# one broad question (one search named 10 vendors for ExxonMobil). Categories, not names.
+_DISCOVERY_ANGLES = [
+    "IT services, systems integration, application management and IT outsourcing firms "
+    "(global majors AND mid-tier, regional and offshore providers)",
+    "enterprise software, SaaS and platform vendors (ERP, CRM, HCM, supply chain, asset "
+    "management, procurement, collaboration, low-code) and their implementation partners",
+    "cloud, data, analytics, AI/ML and generative-AI providers — hyperscalers, data platforms, "
+    "AI start-ups and emerging specialists, including pilots and co-innovation agreements",
+    "engineering & R&D services, industrial software, OT/automation, digital twin, simulation, "
+    "PLM, IoT, robotics and plant/process engineering technology vendors",
+    "infrastructure, hardware, network, telecom/connectivity, data-centre, HPC/supercomputing "
+    "and cybersecurity vendors",
+    "vendors that name the company as a client in THEIR OWN press releases, case studies, "
+    "earnings calls, annual reports and investor presentations",
+]
+
+
+def _discovery_prompt(company_name: str, domain: str, angle: str = "") -> str:
     """Find WHO the company buys technology from — names come from search, never a fixed list."""
     y = date.today().year
+    focus = f"\nFOCUS OF THIS SEARCH: {angle}\n" if angle else ""
     return f"""You are an IT market analyst with live Google Search.
 
 COMPANY: {company_name} | Website: {domain}
-
+{focus}
 TASK: List EVERY vendor that has sold IT, technology, software, cloud, data/AI, or
-Engineering & R&D services to {company_name} (as the BUYER) in {y - 10}–{y}.
+Engineering & R&D services to {company_name} (as the BUYER) in {y - 10}–{y}. Cover the
+company's subsidiaries, business units and regional affiliates too.
 
 Run ALL of these searches, and more as leads appear:
   - "{company_name}" selects OR awards OR signs contract technology OR IT OR software
@@ -751,8 +771,8 @@ Run ALL of these searches, and more as leads appear:
 Include global majors AND mid-tier, regional and emerging/niche firms. Exclude acquisitions,
 investments, and deals where {company_name} is the seller.
 
-Return ONLY a JSON array of strings — exact vendor company names, most significant first,
-at most 60. No prose. No markdown."""
+Run at least 10 different searches. Return ONLY a JSON array of strings — exact vendor
+company names, most significant first, at most 50. No prose. No markdown."""
 
 
 def _vendor_sweep_prompt(company_name: str, domain: str, vendors: list[str],
@@ -1908,17 +1928,18 @@ async def enrich_company(
            + " + vendor discovery…"}
     futures = {f"p{i}": loop.run_in_executor(None, _gemini_extract_deals_sync, p, company_name, run_id)
                for i, p in enumerate(prompts, 1)}
-    futures["discover"] = loop.run_in_executor(None, _gemini_list_sync,
-                                               _discovery_prompt(company_name, domain), company_name, run_id)
+    for ai, angle in enumerate(_DISCOVERY_ANGLES):
+        futures[f"discover{ai}"] = loop.run_in_executor(
+            None, _gemini_list_sync, _discovery_prompt(company_name, domain, angle), company_name, run_id)
     vendors: list[str] = []
     async for ev in _settle(futures, CALL_TIMEOUT + 30):
         if ev[0] == "beat":
             yield {"type": "heartbeat", "message": ev[1]}
             continue
         _, name, result = ev
-        if name == "discover":
-            vendors = [v for v in result if isinstance(v, str) and v.strip()]
-            yield {"type": "heartbeat", "message": f"🧭 {len(vendors)} vendors found working with {company_name}"}
+        if name.startswith("discover"):
+            vendors += [v for v in result if isinstance(v, str) and v.strip()]
+            yield {"type": "heartbeat", "message": f"🧭 Vendor discovery: {len(set(map(_vendor_core, vendors)))} vendors so far"}
             continue
         fresh = await _accept(result)
         for deal in fresh:
@@ -1937,12 +1958,12 @@ async def enrich_company(
             if core and core not in seen_v and not (set(name_tokens(v)) & own):
                 seen_v.add(core)
                 names.append(re.sub(r"\s*\([^)]*\)\s*$", "", v.strip()))
-        names = names[:60]
+        names = names[:150]
         if names:
             fields_json_keys = {f["key"]: f"<{f['type']}>" for f in SCHEMA_FIELDS}
             fields_desc = "\n".join(f'  "{f["key"]}": "{f["description"]}"' for f in SCHEMA_FIELDS)
             sector_block = _detect_sector_block(company_name)
-            groups = [names[i:i + 5] for i in range(0, len(names), 5)]
+            groups = [names[i:i + 4] for i in range(0, len(names), 4)]
             yield {"type": "heartbeat", "message": f"🔎 Vendor-by-vendor search: {len(names)} vendors in {len(groups)} batches…"}
             futures = {f"v{i}": loop.run_in_executor(
                            None, _gemini_extract_deals_sync,
