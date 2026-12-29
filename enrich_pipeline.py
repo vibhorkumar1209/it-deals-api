@@ -1911,7 +1911,18 @@ async def enrich_company(
             fresh.append(deal)
         if fresh:
             await attach_sources(fresh, company_name, domain, resolver)
-        return fresh
+        # Same deal under two vendor spellings ("Microsoft" / "Microsoft Corporation"):
+        # once each has its source, the same page + a shared vendor word is one deal.
+        kept = []
+        for deal in fresh:
+            src, vt = deal.get("source"), set(name_tokens(deal.get("vendor", "")))
+            if src and any(o is not deal and o.get("source") == src
+                           and vt & set(name_tokens(o.get("vendor", ""))) for o in emitted_deals
+                           if o in kept or o not in fresh):
+                emitted_deals.remove(deal)
+                continue
+            kept.append(deal)
+        return kept
 
     def _row(deal: dict) -> dict:
         row = {"company_name": company_name, "domain": domain, "_status": "ok", "_sources": 1}
