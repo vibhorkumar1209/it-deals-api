@@ -722,6 +722,54 @@ INDUSTRY_CONTEXT = {
 }
 
 
+def _window() -> str:
+    y = date.today().year
+    return f"{y - 10}–{y}"
+
+
+def _discovery_prompt(company_name: str, domain: str) -> str:
+    """Find WHO the company buys technology from — names come from search, never a fixed list."""
+    y = date.today().year
+    return f"""You are an IT market analyst with live Google Search.
+
+COMPANY: {company_name} | Website: {domain}
+
+TASK: List EVERY vendor that has sold IT, technology, software, cloud, data/AI, or
+Engineering & R&D services to {company_name} (as the BUYER) in {y - 10}–{y}.
+
+Run ALL of these searches, and more as leads appear:
+  - "{company_name}" selects OR awards OR signs contract technology OR IT OR software
+  - "{company_name}" "strategic partner" OR "preferred partner" OR "multi-year agreement" IT
+  - "{company_name}" outsourcing OR "managed services" OR "application services" vendor
+  - "{company_name}" digital transformation partner OR cloud partner OR AI partner
+  - "{company_name}" engineering services OR R&D partner OR "product engineering"
+  - "{company_name}" client OR customer site:newsroom OR "press release" IT services
+  - vendor case studies, investor-call mentions and analyst notes naming {company_name}
+    as a client (IT services firms often name big clients in earnings calls and annual reports)
+  - "{company_name}" deal {y - 1} OR {y} technology vendor; and the same for earlier years
+
+Include global majors AND mid-tier, regional and emerging/niche firms. Exclude acquisitions,
+investments, and deals where {company_name} is the seller.
+
+Return ONLY a JSON array of strings — exact vendor company names, most significant first,
+at most 60. No prose. No markdown."""
+
+
+def _vendor_sweep_prompt(company_name: str, domain: str, vendors: list[str],
+                         fields_desc: str, fields_json_keys: dict, sector_block: str) -> str:
+    searches = "\n".join(
+        f'  - "{company_name}" "{v}" contract OR agreement OR deal OR partnership OR selects\n'
+        f'  - "{v}" "{company_name}" press release OR newsroom OR client OR case study'
+        for v in vendors
+    )
+    return _make_prompt(
+        company_name, domain, "", searches,
+        "  - only the vendors named above — find EVERY separate contract, renewal and expansion",
+        "Search each vendor separately. A vendor often has several distinct deals with the "
+        "same client (new contract, renewal, expansion, new scope) — return one row for each.",
+        fields_desc, fields_json_keys, sector_block)
+
+
 def _tcv_acv_rules(company_name: str) -> str:
     return f"""- deal_value (TCV): NUMERIC $ ONLY — "$XM" or "$XB". Use the publicly stated figure if
   available; otherwise ESTIMATE using ALL of the following signals in order:
@@ -785,6 +833,9 @@ DEAL CATEGORIES TO CAPTURE (find ALL of these):
 6. Enterprise Operations Partnerships — long-term IT ops partnerships, co-innovation agreements
 7. Cybersecurity & Compliance — security platform contracts, SOC outsourcing, compliance tools
 8. Analytics, AI & Data — AI/ML platform deals, data lake, BI, advanced analytics contracts
+9. Software — enterprise software licences, SaaS subscriptions, platform and enterprise agreements
+10. Engineering & R&D Services (ER&D) — product engineering, embedded/software engineering,
+    plant/process engineering, digital engineering, PLM, simulation, testing, R&D outsourcing
 {sector_block}
 
 CAPTIVE / GCC AWARENESS: If {company_name} operates internal Captive/GCC centres or has been
@@ -814,15 +865,20 @@ Vendor/partner searches (pair each with company name):
 {known_vendors}
 {extra_searches}
 
+VENDOR COVERAGE — be exhaustive: for every vendor you find in ANY result, run a follow-up
+search "{company_name}" + that vendor to catch its other contracts with {company_name}.
+Cover every tier: global IT service majors, hyperscalers, enterprise software houses,
+ER&D service providers, mid-tier and regional SIs, and emerging/niche AI, data and cloud firms.
+
 EXTRACTION RULES:
 - Do NOT omit a deal because the value is "Undisclosed" — label its size as
   "Estimated Enterprise Account", "Volume-Based Pricing", or "Managed Services Framework"
   and still provide a numeric TCV estimate in deal_value.
 - Read full articles, not just headlines. One JSON object per distinct deal.
-- Capture deals across ALL years available (2010 onwards).
+- Capture deals from the LAST 10 YEARS ({_window()}), newest first. Skip older deals.
 - Include press releases, news, vendor announcements, IR filings, annual reports,
   AND LinkedIn posts/case studies from implementation partners ("proud to announce", etc.).
-- When a deal involves both an SI partner (Accenture, TCS…) AND an underlying platform
+- When a deal involves both an SI or implementation partner AND an underlying platform
   (Google Cloud, AWS…), the SI partner is "vendor" — platform goes in description.
 
 Return ONLY a valid JSON array:
@@ -849,7 +905,9 @@ FIELD RULES:
   Infrastructure | Automation | ERP | Digital Transformation | Payments | Open Banking | DevOps | Data Platform | Other
 - description: UP TO 100-200 WORDS — scope, platforms, data volumes, team size, business rationale.
   Short sentence only if source has genuinely little detail.
-- source: direct URL to press release, article, or filing
+- source: direct URL of the ORIGINAL announcement — the vendor's or {company_name}'s own press
+  release / newsroom page, a press-release wire, an SEC/IR filing, or the original news article.
+  Never a search-engine, aggregator, data-provider or redirect link.
 
 Return ONLY the raw JSON array. No prose. No markdown fences.
 Example shape: {json.dumps(fields_json_keys)}
@@ -1396,15 +1454,17 @@ def _build_prompts(
   - "{company_name}" software licence OR enterprise agreement renewal
   - site:businesswire.com OR site:prnewswire.com "{company_name}" selects OR contract
   - site:businesswire.com OR site:prnewswire.com "{company_name}" technology deal
+  - "{company_name}" engineering services OR R&D services OR product engineering partner
+  - "{company_name}" selects OR chooses OR expands partnership technology OR digital OR AI
 
 IMPORTANT: Run ALL of the searches above — do not stop early just because you found a few
 deals. The LinkedIn and implementation-partner searches at the top often surface deals that
 have NO press release anywhere else, so skipping them means missing real deals."""
 
     p1_vendors = (
-        "Accenture, Infosys, TCS, Wipro, HCLTech, Cognizant, Capgemini, DXC Technology, "
-        "IBM, SAP, Oracle, Microsoft, AWS, Google Cloud, ServiceNow, Salesforce, Workday, "
-        "EY, Deloitte, KPMG, PwC"   # their IT consulting / implementation practices
+        "  - every global IT services / systems-integrator firm that has worked with the company\n"
+        "  - every hyperscaler and enterprise software vendor it buys from\n"
+        "  - the IT / technology consulting practices of professional-services firms"
     )
 
     prompt1 = _make_prompt(company_name, domain, linkedin_block,
@@ -1413,13 +1473,15 @@ have NO press release anywhere else, so skipping them means missing real deals."
 
     # ── Prompt 2: year sweep + sector vendors + user focus ────────────────────
     year_searches = "\n".join(
-        f'  - "{company_name}" IT contract OR technology services agreement OR hardware supply {y}'
-        for y in range(2016, date.today().year + 1)
+        f'  - "{company_name}" IT OR software OR engineering services contract OR agreement {y}'
+        for y in range(date.today().year - 10, date.today().year + 1)
     )
 
-    p2_vendors = "Dell Technologies, HPE, Atos, NTT DATA, Unisys, Fujitsu, T-Systems, CGI, Snowflake, CrowdStrike, Palo Alto Networks"
-    if sector_vendors:
-        p2_vendors += f", {sector_vendors}"
+    p2_vendors = (
+        "  - infrastructure, hardware, network and security vendors\n"
+        "  - mid-tier, regional and emerging IT, data, AI and cloud specialists\n"
+        "  - engineering & R&D service providers"
+    )
 
     extra_parts = []
     if sector_searches:
@@ -1457,7 +1519,7 @@ Run ALL of these searches before answering:
   - "{company_name}" Google Cloud partner case study
   - "{company_name}" AWS partner case study
   - "{company_name}" Microsoft Azure partner case study
-  - "{company_name}" NTT DATA OR Wipro OR Infosys OR TCS OR Capgemini OR Accenture case study
+  - "{company_name}" systems integrator OR "IT services" case study client story
 
 For each deal found, return one JSON object:
 [
@@ -1641,9 +1703,11 @@ def _gemini_extract_deals_sync(
             row["deal_estimated"] = est
             # Replace the model's invented source URL with a Google-Search-verified
             # grounding link (real, working URL) — prevents 404s entirely
-            row["source"] = _match_grounding_source(
-                row.get("vendor", ""), row.get("description", ""), grounding_sources
-            )
+            # Picked later by deal_sources: the model's URL and grounding pages are
+            # fetched and checked, and the wrapper links are never published.
+            row["_model_source"] = row.get("source", "")
+            row["_grounding"] = grounding_sources
+            row["source"] = ""
             desc = row.get("description", "")
             drop = ("corporate transaction" if _is_corporate_transaction(desc)
                     else "company is supplier" if _is_self_supplied(row.get("vendor", ""), company_name)
@@ -1672,6 +1736,28 @@ def _gemini_extract_deals_sync(
         return []
     except Exception as e:
         logger.error(f"Parse error for {company_name}: {e}")
+        return []
+
+
+def _gemini_list_sync(prompt: str, company_name: str, run_id: str = "") -> list:
+    """Grounded Gemini call that returns a plain JSON list (vendor discovery)."""
+    try:
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=GOOGLE_AI_KEY, http_options={"timeout": 180_000})
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash", contents=prompt,
+            config=types.GenerateContentConfig(tools=[types.Tool(google_search=types.GoogleSearch())],
+                                               temperature=0.1, max_output_tokens=8192))
+        from usage_logger import log_gemini_usage
+        log_gemini_usage("it_deal_finder", company_name, resp, grounded=True, run_id=run_id)
+        text = "".join(getattr(p, "text", "") or "" for c in (resp.candidates or [])
+                       for p in (c.content.parts or []))
+        clean = re.sub(r"```(?:json)?", "", text).strip()
+        parsed = parse_lenient(clean)
+        return [str(v.get("vendor") if isinstance(v, dict) else v) for v in (parsed or []) if v]
+    except Exception as e:
+        logger.warning(f"Vendor discovery failed for {company_name}: {type(e).__name__}: {e}")
         return []
 
 
@@ -1749,67 +1835,133 @@ async def enrich_company(
         desc_part = (deal.get("description") or "")[:60].strip().lower()
         return f"{vendor}|{date_part}|{desc_part}|{suffix}"
 
-    prompts = _build_prompts(company_name, domain, linkedin_url, ft, fv)
+    from deal_sources import SourceResolver, attach_sources, name_tokens
+
     erd_mode = _has_erd_trigger(ft)
-    seen_keys: set[str] = set()   # deduplicate across the two calls
+    prompts = _build_prompts(company_name, domain, linkedin_url, ft, fv)
+    seen_keys: set[str] = set()
     total_deals = 0
-    CALL_TIMEOUT = 150            # 2.5 min per call
+    no_source = 0
+    CALL_TIMEOUT = 150            # 2.5 min per call (they run side by side)
+    cutoff = date.today().year - 10
+    resolver = SourceResolver()
+    loop = asyncio.get_event_loop()
 
-    for call_idx, prompt in enumerate(prompts, 1):
-        if erd_mode:
-            label = {1: "ER&D / engineering co-development sweep",
-                      2: "ER&D industry-adapted sweep"}.get(call_idx, "ER&D additional sweep")
-        else:
-            label = {1: "broad IT & cloud deals", 2: "year-by-year + vendor sweep",
-                      3: "LinkedIn / implementation-partner sweep"}.get(call_idx, "additional sweep")
-        yield {"type": "heartbeat",
-               "message": f"🔍 [{call_idx}/{len(prompts)}] Searching {company_name}: {label}…"}
-        await asyncio.sleep(0)
+    def _recent(deal: dict) -> bool:
+        """Last 10 years only. Undated deals are kept."""
+        for k in ("last_detected", "start_date", "date_signed"):
+            m = re.match(r"\s*(\d{4})", deal.get(k) or "")
+            if m:
+                return int(m.group(1)) >= cutoff
+        return True
 
-        loop = asyncio.get_event_loop()
-        future = loop.run_in_executor(None, _gemini_extract_deals_sync, prompt, company_name, run_id)
+    async def _settle(futures: dict, timeout: int):
+        """Wait for Gemini calls running side by side; yield ('beat', msg) or ('done', name, deals)."""
+        pending = dict(futures)
+        waited = 0
+        while pending and waited < timeout:
+            done, _ = await asyncio.wait(list(pending.values()), timeout=10)
+            waited += 10
+            for name in [n for n, f in pending.items() if f in done]:
+                f = pending.pop(name)
+                try:
+                    result = f.result()
+                except Exception as e:
+                    logger.error(f"Gemini call {name} error for {company_name}: {e}", exc_info=True)
+                    result = []
+                yield ("done", name, result)
+            if pending:
+                yield ("beat", f"🌐 {len(pending)} search{'es' if len(pending) > 1 else ''} running… ({waited}s)")
+        for name, f in pending.items():
+            f.cancel()
+            logger.warning(f"Call {name} timed out for {company_name}")
+            yield ("done", name, [])
 
-        elapsed = 0
-        call_deals: list[dict] = []
-
-        while elapsed < CALL_TIMEOUT:
-            try:
-                call_deals = await asyncio.wait_for(asyncio.shield(future), timeout=10)
-                break
-            except asyncio.TimeoutError:
-                elapsed += 10
-                yield {"type": "heartbeat",
-                       "message": f"🌐 [{call_idx}/{len(prompts)}] Gemini searching… ({elapsed}s)"}
-                await asyncio.sleep(0)
-            except Exception as e:
-                logger.error(f"Gemini call {call_idx} error for {company_name}: {e}", exc_info=True)
-                yield {"type": "heartbeat", "message": f"⚠️ Call {call_idx} error: {e}"}
-                call_deals = []
-                break
-        else:
-            future.cancel()
-            logger.warning(f"Call {call_idx} timed out for {company_name}")
-            yield {"type": "heartbeat", "message": f"⏱ Call {call_idx} timed out — partial results below"}
-
-        # Deduplicate and stream new deals immediately
-        new_deals = 0
+    async def _accept(call_deals: list[dict]) -> list[dict]:
+        """Dedup, keep last-10-year deals, and give each a checked direct source link."""
+        fresh = []
         for deal in call_deals:
-            dedup_key = _dedup_key(deal)
-            if dedup_key in seen_keys or _is_fuzzy_duplicate(deal):
+            if not _recent(deal):
                 continue
-            seen_keys.add(dedup_key)
+            key = _dedup_key(deal)
+            if key in seen_keys or _is_fuzzy_duplicate(deal):
+                continue
+            seen_keys.add(key)
             emitted_deals.append(deal)
-            row = {"company_name": company_name, "domain": domain, "_status": "ok", "_sources": 1}
-            row.update(deal)
-            yield {"type": "row_done", "row": row}
+            fresh.append(deal)
+        if fresh:
+            await attach_sources(fresh, company_name, domain, resolver)
+        return fresh
+
+    def _row(deal: dict) -> dict:
+        row = {"company_name": company_name, "domain": domain, "_status": "ok", "_sources": 1}
+        row.update(deal)
+        return row
+
+    # ── Phase 1: broad sweeps + vendor discovery, side by side ───────────────
+    labels = ({1: "ER&D / engineering co-development sweep", 2: "ER&D industry-adapted sweep"}
+              if erd_mode else
+              {1: "broad IT, software & ER&D deals", 2: "year-by-year sweep",
+               3: "LinkedIn / implementation-partner sweep"})
+    yield {"type": "heartbeat", "message": f"🔍 Searching {company_name}: "
+           + ", ".join(labels.get(i, "additional sweep") for i in range(1, len(prompts) + 1))
+           + " + vendor discovery…"}
+    futures = {f"p{i}": loop.run_in_executor(None, _gemini_extract_deals_sync, p, company_name, run_id)
+               for i, p in enumerate(prompts, 1)}
+    futures["discover"] = loop.run_in_executor(None, _gemini_list_sync,
+                                               _discovery_prompt(company_name, domain), company_name, run_id)
+    vendors: list[str] = []
+    async for ev in _settle(futures, CALL_TIMEOUT + 30):
+        if ev[0] == "beat":
+            yield {"type": "heartbeat", "message": ev[1]}
+            continue
+        _, name, result = ev
+        if name == "discover":
+            vendors = [v for v in result if isinstance(v, str) and v.strip()]
+            yield {"type": "heartbeat", "message": f"🧭 {len(vendors)} vendors found working with {company_name}"}
+            continue
+        fresh = await _accept(result)
+        for deal in fresh:
+            no_source += not deal.get("source")
+            yield {"type": "row_done", "row": _row(deal)}
             await asyncio.sleep(0.05)
-            new_deals += 1
-            total_deals += 1
+        total_deals += len(fresh)
+        yield {"type": "heartbeat", "message": f"✅ {labels.get(int(name[1:]), 'sweep')}: +{len(fresh)} deals (total {total_deals})"}
 
-        yield {"type": "heartbeat",
-               "message": f"✅ Call {call_idx} done: +{new_deals} deals (total {total_deals})"}
-        await asyncio.sleep(0)
-
+    # ── Phase 2: one search per vendor group — every vendor discovered or found ──
+    if not erd_mode:
+        own = set(name_tokens(company_name))
+        names, seen_v = [], set()
+        for v in vendors + [d.get("vendor", "") for d in emitted_deals]:
+            core = _vendor_core(v)
+            if core and core not in seen_v and not (set(name_tokens(v)) & own):
+                seen_v.add(core)
+                names.append(re.sub(r"\s*\([^)]*\)\s*$", "", v.strip()))
+        names = names[:60]
+        if names:
+            fields_json_keys = {f["key"]: f"<{f['type']}>" for f in SCHEMA_FIELDS}
+            fields_desc = "\n".join(f'  "{f["key"]}": "{f["description"]}"' for f in SCHEMA_FIELDS)
+            sector_block = _detect_sector_block(company_name)
+            groups = [names[i:i + 5] for i in range(0, len(names), 5)]
+            yield {"type": "heartbeat", "message": f"🔎 Vendor-by-vendor search: {len(names)} vendors in {len(groups)} batches…"}
+            futures = {f"v{i}": loop.run_in_executor(
+                           None, _gemini_extract_deals_sync,
+                           _vendor_sweep_prompt(company_name, domain, g, fields_desc, fields_json_keys, sector_block),
+                           company_name, run_id)
+                       for i, g in enumerate(groups)}
+            async for ev in _settle(futures, CALL_TIMEOUT + 60):
+                if ev[0] == "beat":
+                    yield {"type": "heartbeat", "message": ev[1]}
+                    continue
+                fresh = await _accept(ev[2])
+                for deal in fresh:
+                    no_source += not deal.get("source")
+                    yield {"type": "row_done", "row": _row(deal)}
+                    await asyncio.sleep(0.05)
+                total_deals += len(fresh)
+                yield {"type": "heartbeat", "message": f"✅ Vendor batch: +{len(fresh)} deals (total {total_deals})"}
+    if total_deals:
+        yield {"type": "heartbeat", "message": f"🔗 Direct source link for {total_deals - no_source}/{total_deals} deals"}
     # ── Fallback: retry with brand name if subsidiary name returned nothing ──────
     if total_deals == 0 and brand_name.lower() != company_name.lower():
         yield {"type": "heartbeat",
@@ -1842,16 +1994,8 @@ async def enrich_company(
             else:
                 future.cancel()
 
-            for deal in call_deals:
-                dedup_key = _dedup_key(deal)
-                if dedup_key in seen_keys or _is_fuzzy_duplicate(deal):
-                    continue
-                seen_keys.add(dedup_key)
-                emitted_deals.append(deal)
-                row = {"company_name": company_name, "domain": domain,
-                       "_status": "ok", "_sources": 1}
-                row.update(deal)
-                yield {"type": "row_done", "row": row}
+            for deal in await _accept(call_deals):
+                yield {"type": "row_done", "row": _row(deal)}
                 await asyncio.sleep(0.05)
                 total_deals += 1
 
@@ -1931,15 +2075,8 @@ Return ONLY the raw JSON array. No prose. No markdown fences.
         if partner_deals:
             yield {"type": "heartbeat",
                    "message": f"✅ Found {len(partner_deals)} IT partners for {company_name}"}
-            for deal in partner_deals:
-                dedup_key = _dedup_key(deal, suffix="partner")
-                if dedup_key in seen_keys or _is_fuzzy_duplicate(deal):
-                    continue
-                seen_keys.add(dedup_key)
-                emitted_deals.append(deal)
-                row = {"company_name": company_name, "domain": domain, "_status": "ok", "_sources": 1}
-                row.update(deal)
-                yield {"type": "row_done", "row": row}
+            for deal in await _accept(partner_deals):
+                yield {"type": "row_done", "row": _row(deal)}
                 await asyncio.sleep(0.05)
                 total_deals += 1
         else:
@@ -1949,3 +2086,5 @@ Return ONLY the raw JSON array. No prose. No markdown fences.
             for f in SCHEMA_FIELDS:
                 row[f["key"]] = ""
             yield {"type": "row_done", "row": row}
+
+    await resolver.close()
